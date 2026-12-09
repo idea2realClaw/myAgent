@@ -33,6 +33,37 @@ npm install
 node server.js
 ```
 
+## macOS 10.13 Compatibility (MinVersion)
+
+`start.sh` detects the macOS version at launch. On **macOS 10.13 (High Sierra) or earlier**
+it automatically starts the **MinVersion backend** (`backend/server-min.cjs`) instead of the
+standard Express backend. The WebUI is **the same file** (`frontend/dist/index.html`) on the
+same port (`http://localhost:3737`), and tool calling still works.
+
+- **Zero npm dependencies** for the MinVersion backend — only Node.js built-ins are used.
+  `start.sh` skips `npm install` entirely in this mode. Node.js >= 10 is required.
+- **Tools available in chat:** `exec_command`, `read_file`, `write_file`, `list_files`
+  (file tools are sandboxed to the project directory). Native OpenAI-function-calling /
+  Anthropic tool_use formats are supported, with the same WebSocket events
+  (`tool_call`, `tool_result`, `chat_chunk`, `done`) as the full server.
+- **Providers:** OpenAI-compatible (OpenAI / OpenRouter / local endpoints) and Anthropic.
+  API keys still come from `.env` or `<PROVIDER>_API_KEY` / `MYAGENT_API_KEY` — never from `config.json`.
+- **Not included in MinVersion:** parallel task decomposition, sub-agents, Feishu channel,
+  and direct `POST /api/skills/:name/run` (skills can still be listed/read, and executed
+  through chat tool calls).
+
+Explicit control:
+
+```bash
+./start.sh            # auto: MinVersion on macOS <= 10.13, otherwise standard
+./start.sh min        # force MinVersion (useful for testing)
+./start.sh standard   # force the standard backend
+MYAGENT_MODE=min ./start.sh start   # same via environment variable
+```
+
+Optional environment overrides for local / mock providers:
+`MYAGENT_PROVIDER`, `MYAGENT_BASE_URL`, `MYAGENT_MODEL`.
+
 ## Configuration
 
 API keys are **never stored in `config.json` and never committed to the repository**. `config.json` is
@@ -119,7 +150,8 @@ These are injected into every conversation as system context. Their raw contents
 ```
 agent-webui/
 ├── backend/
-│   ├── server.js           # Express + WebSocket server
+│   ├── server.js           # Express + WebSocket server (standard)
+│   ├── server-min.cjs      # Zero-dependency backend (macOS <= 10.13, same WebUI)
 │   ├── llm-adapter.js      # OpenAI / Claude / OpenRouter adapter
 │   ├── skill-loader.js     # SKILL.md discovery & loading
 │   ├── identity-manager.js # ID/DNA/Soul injection & output filtering

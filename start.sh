@@ -17,6 +17,32 @@ case "$__OS_TYPE" in
 esac
 export __OS
 
+# ── macOS Version Detection / MinVersion Selection ────────
+# MyAgent MinVersion runs the SAME WebUI via a zero-dependency Node backend
+# on macOS 10.13 (High Sierra) and earlier.
+__MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || true)"
+__MIN_VERSION=0
+if [ "$__OS" = "mac" ] && [ -n "$__MACOS_VERSION" ]; then
+  __MACOS_MAJOR="$(printf '%s' "$__MACOS_VERSION" | cut -d. -f1)"
+  __MACOS_MINOR="$(printf '%s' "$__MACOS_VERSION" | cut -d. -f2)"
+  if [ -z "$__MACOS_MINOR" ]; then __MACOS_MINOR=0; fi
+  if [ "$__MACOS_MAJOR" -lt 10 ] 2>/dev/null || \
+     { [ "$__MACOS_MAJOR" -eq 10 ] 2>/dev/null && [ "$__MACOS_MINOR" -le 13 ] 2>/dev/null; }; then
+    __MIN_VERSION=1
+  fi
+fi
+# Explicit command override must be known before the banner is printed
+case "${1:-start}" in
+  min)              MYAGENT_MODE=min ;;
+  standard|full)    MYAGENT_MODE=standard ;;
+esac
+# Explicit override: MYAGENT_MODE=min|full|standard|auto (default: auto)
+case "${MYAGENT_MODE:-auto}" in
+  min)                 __MIN_VERSION=1 ;;
+  full|standard|normal) __MIN_VERSION=0 ;;
+esac
+export __MIN_VERSION
+
 # ── Node.js Discovery ───────────────────────────────────────
 # Try to find node in common locations for current OS
 if [ "$__OS" = "mac" ] || [ "$__OS" = "linux" ]; then
@@ -73,13 +99,27 @@ else
 fi
 APP_PORT=3737
 
+# MinVersion uses the zero-dependency backend (same frontend, same port).
+if [ "$__MIN_VERSION" -eq 1 ]; then
+  SERVER_JS="$BACKEND_DIR/server-min.cjs"
+  if [ ! -f "$SERVER_JS" ]; then
+    echo "MinVersion backend not found: $SERVER_JS"
+    exit 1
+  fi
+fi
+
 # ── Proxy avoidance ─────────────────────────────────────────
 export no_proxy="${no_proxy:+$no_proxy,}localhost,127.0.0.1"
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1"
 
 set -e
 echo "Node.js found: $(command -v node)"
-echo "OS detected: $__OS"
+echo "OS detected: $__OS${__MACOS_VERSION:+ (macOS $__MACOS_VERSION)}"
+if [ "$__MIN_VERSION" -eq 1 ]; then
+  echo "Mode: MinVersion (macOS 10.13 compatible, zero npm dependencies)"
+else
+  echo "Mode: Standard"
+fi
 echo ""
 
 # ── Python Virtual Environment Setup ─────────────────────────
@@ -112,8 +152,10 @@ echo "       Agent WebUI Launcher (MyAgent)"
 echo "=============================================="
 echo ""
 
-# ── Install deps if needed ────────────────────────────────
-if [ ! -d "$BACKEND_DIR/node_modules" ]; then
+# ── Install deps if needed (MinVersion needs none) ────────
+if [ "$__MIN_VERSION" -eq 1 ]; then
+  echo "MinVersion: skipping npm install (zero npm dependencies)"
+elif [ ! -d "$BACKEND_DIR/node_modules" ]; then
   echo "Installing dependencies..."
   cd "$BACKEND_DIR" && npm install
   cd "$SCRIPT_DIR"
@@ -376,16 +418,39 @@ case "${1:-start}" in
   dev|foreground)
     run_foreground
     ;;
+  min)
+    # Force MinVersion regardless of detected macOS version
+    MYAGENT_MODE=min
+    export MYAGENT_MODE
+    __MIN_VERSION=1
+    SERVER_JS="$BACKEND_DIR/server-min.cjs"
+    start_server
+    sleep 1
+    show_status
+    ;;
+  standard|full)
+    # Force the standard backend regardless of detected macOS version
+    MYAGENT_MODE=standard
+    export MYAGENT_MODE
+    __MIN_VERSION=0
+    start_server
+    sleep 1
+    show_status
+    ;;
   *)
-    echo "Usage: $0 {start|stop|restart|status|logs|log|dev}"
+    echo "Usage: $0 {start|stop|restart|status|logs|log|dev|min|standard}"
     echo ""
-    echo "  start      - Start MyAgent (default, single process, self-monitoring)"
+    echo "  start      - Start MyAgent (auto: MinVersion on macOS <= 10.13)"
     echo "  stop       - Stop MyAgent"
     echo "  restart    - Restart MyAgent (graceful self re-exec)"
     echo "  status     - Show MyAgent status"
     echo "  logs       - View recent logs (last 50 lines)"
     echo "  log        - Follow logs in real-time (Ctrl+C to stop)"
     echo "  dev        - Run in foreground mode (see logs in terminal)"
+    echo "  min        - Force MinVersion (same WebUI, zero npm dependencies)"
+    echo "  standard   - Force the standard backend"
+    echo ""
+    echo "Environment: MYAGENT_MODE=min|standard|auto overrides auto-detection"
     exit 1
     ;;
 esac
