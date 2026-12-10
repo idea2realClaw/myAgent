@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 
 import registry from './tool-registry.js';
 import { decodeShell } from './shell-decode.js';
+import { sanitizeDeep } from './text-encoding.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -109,9 +110,12 @@ export async function executeTool(toolCall, opts = {}) {
     
     if (result.success) {
       // Format result for LLM consumption
+      // 统一编码卫生：工具/网页/子进程返回的文本里若夹带
+      // 「UTF-8 被按 Latin-1/CP1252 解码」的乱码，在这里一次性修掉，
+      // 避免模型照抄进最终回答（否则前端/飞书都会跟着显示乱码）。
       return {
         success: true,
-        output: JSON.stringify(result.result, null, 2),
+        output: JSON.stringify(sanitizeDeep(result.result), null, 2),
         metadata: result.metadata,
       };
     } else {

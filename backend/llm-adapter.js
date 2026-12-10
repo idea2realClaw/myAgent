@@ -11,6 +11,11 @@ import { repairJsonArgs } from './json-repair-util.js';
 // 会卡死。超时后抛错，由调用方 try/catch 兜底(退化为单一子任务)，状态得以推进。
 const DEFAULT_LLM_TIMEOUT_MS = 90000;
 
+// 单次 LLM 调用默认最大输出 token 数。统一缺省为 4096，避免不同 provider /
+// 不同分支行为不一致；显式传入 options.maxTokens 时以调用方为准（用 ?? 而非 ||，
+// 这样分类等小 token 任务传 10 时不会被默认值覆盖）。
+const DEFAULT_MAX_TOKENS = 4096;
+
 // 超时熔断：包裹任意 promise，超时即 reject，避免调用方无限挂起。
 function withTimeout(promise, ms, label) {
   let timer;
@@ -79,7 +84,7 @@ export class LLMAdapter {
       model: model || 'gpt-4o',
       messages,
       temperature: options.temperature ?? 0.7,
-      max_tokens: options.maxTokens,
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
       tools: options.tools || undefined,
       ...options.extra,
     });
@@ -100,6 +105,7 @@ export class LLMAdapter {
       model: model || 'gpt-4o',
       messages,
       temperature: options.temperature ?? 0.7,
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
       stream: true,
       ...options.extra,
       ...(options.signal ? { signal: options.signal } : {}),
@@ -191,7 +197,7 @@ export class LLMAdapter {
 
     const response = await client.messages.create({
       model: model || 'claude-opus-4-5',
-      max_tokens: options.maxTokens || 8192,
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
       system: sysMsg?.content,
       messages: convMsgs,
     });
@@ -208,7 +214,7 @@ export class LLMAdapter {
 
     const stream = client.messages.stream({
       model: model || 'claude-opus-4-5',
-      max_tokens: options.maxTokens || 8192,
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
       system: sysMsg?.content,
       messages: convMsgs,
       ...(options.signal ? { signal: options.signal } : {}),
@@ -242,7 +248,7 @@ export class LLMAdapter {
         model: model || 'qgenie-default',
         messages,
         temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
+        max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
         stream: false,
       }),
     });
@@ -325,7 +331,7 @@ export class LLMAdapter {
         model: model || 'local-default',
         messages,
         temperature: options.temperature ?? 0.7,
-        max_tokens: options.maxTokens,
+        max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
         stream: false,
       }),
     });
@@ -422,7 +428,7 @@ export class LLMAdapter {
       tools: openaiTools,
       tool_choice: 'auto',
       temperature: options.temperature ?? 0.2,
-      max_tokens: options.maxTokens || 2000,
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
       ...options.extra,
     });
 

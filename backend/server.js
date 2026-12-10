@@ -51,7 +51,7 @@ import { truncateToolResult, estimateWireTokens, estimateTokens, resolveModelCon
 import { SnapshotManager } from './snapshot-manager.js';
 import { PermissionManager } from './permission-manager.js';
 import { AgentsMdLoader } from './agents-md-loader.js';
-import { feishuConfig, loadConfig as loadFeishuConfig, saveConfig as saveFeishuConfig, sendMessage as sendFeishuMessage, replyMessage as replyFeishuMessage, updateMessage as updateFeishuMessage, setMessageProcessor, setBroadcaster, createWebhookMiddleware, handleWebhookEvent, getStatus as getFeishuStatus, testConnection as testFeishuConnection } from './channels/feishu.js';
+import { feishuConfig, loadConfig as loadFeishuConfig, saveConfig as saveFeishuConfig, sendMessage as sendFeishuMessage, replyMessage as replyFeishuMessage, updateMessage as updateFeishuMessage, setMessageProcessor, setBroadcaster, createWebhookMiddleware, handleWebhookEvent, getStatus as getFeishuStatus, getDiagnostics as getFeishuDiagnostics, testConnection as testFeishuConnection } from './channels/feishu.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.join(__dirname, '..');
@@ -305,7 +305,11 @@ const server = createServer(app);
 const wss = new WebSocketServer({ server });
 
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+// 保留原始 body：飞书事件签名是对「原始字节」算的，用解析后的对象重算必然不匹配
+app.use(express.json({
+  limit: '10mb',
+  verify: (req, _res, buf) => { if (buf && buf.length) req.rawBody = buf; },
+}));
 app.use(express.static(path.join(ROOT_DIR, 'frontend', 'dist'), {
   maxAge: 0,
   setHeaders: (res) => { res.setHeader('Cache-Control', 'no-cache'); },
@@ -1232,6 +1236,11 @@ app.post('/api/channels/feishu/test', async (req, res) => {
   } catch (err) {
     res.json({ success: false, error: err.message });
   }
+});
+
+// Feishu diagnostics — 排查「群里能回、私聊没反应」和乱码问题时先看这里
+app.get('/api/channels/feishu/diagnostics', (req, res) => {
+  res.json(getFeishuDiagnostics());
 });
 
 // ============================================================

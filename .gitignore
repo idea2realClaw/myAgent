@@ -28,3 +28,9 @@ skills/book-downloader/*.pdf
 # 本地模型权重(二进制, 不入库)
 *.onnx
 face_detection_yunet_2023mar.onnx
+
+# video / large media downloads (local delivery artifacts — do NOT commit)
+downloads/
+*.mp4
+*.webm
+*.mkv
