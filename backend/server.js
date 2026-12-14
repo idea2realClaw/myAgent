@@ -178,6 +178,14 @@ function loadConfig() {
     };
     fileApiKeyRaw = '';
   }
+  // 【本地 LLM 切换】MYAGENT_PROFILE 指向 config.json 中 providers 里的某一项，
+  // 仅覆盖本次运行的顶层参数，不改写磁盘 config.json —— 主配置(OpenRouter)始终保留。
+  // 用法：MYAGENT_PROFILE=local-ollama ./start.sh  → 走本机 Ollama(qwen3:8b)
+  // 不设置该变量时行为完全不变（沿用顶层主配置）。
+  const profileName = (process.env.MYAGENT_PROFILE || '').trim();
+  if (profileName && cfg.providers && cfg.providers[profileName]) {
+    cfg = { ...cfg, ...cfg.providers[profileName] };
+  }
   rawFileApiKey = fileApiKeyRaw;
   // 注入真实密钥：环境变量 / .env 优先，其次 config.json（占位符忽略）
   cfg.apiKey = resolveApiKey(cfg);
@@ -206,6 +214,16 @@ function saveConfig(cfg) {
   const toWrite = { ...cfg };
   if (toWrite.apiKey !== rawFileApiKey) {
     toWrite.apiKey = rawFileApiKey;
+  }
+  // profile 模式下，UI 保存不得把本地参数写回主配置顶层，也不得覆盖 providers
+  // （providers 是静态配置，只能手动编辑 config.json 修改）。
+  if ((process.env.MYAGENT_PROFILE || '').trim()) {
+    const disk = fs.existsSync(CONFIG_FILE)
+      ? JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))
+      : {};
+    for (const k of ['provider', 'model', 'apiKey', 'baseURL', 'temperature', 'providers']) {
+      if (disk[k] !== undefined) toWrite[k] = disk[k];
+    }
   }
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(toWrite, null, 2));
 }
