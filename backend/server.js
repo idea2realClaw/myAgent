@@ -1811,32 +1811,45 @@ async function classifyQuestion(llm, userMessage) {
     return { type: 'simple', research: false };
   }
 
-  // ③ 大模型判断：simple / complex / research 的唯一权威来源
+  // ③ 明确的联网/实时信息需求 → research（强制 web_search）
+  //    有些 reasoning 模型（如 nemotron）当路由器时会输出一整段 thinking 而非干净标签，
+  //    导致基于 LLM 的分类失效。因此"用户明确要求搜索/需实时资料"这类强信号用确定性规则兜底，
+  //    保证该联网的问题一定调 web_search，不受模型输出格式影响。
+  const RESEARCH_INTENT_RE = /网络搜索|上网搜|上网查|帮我搜|搜一下|搜一搜|查一下|查一查|查找|搜索|google|谷歌|百度|bing|duckduckgo|最新|新闻|热点|天气|气温|股价|行情|比分|赛果|汇率|今日|今天|近期|最近|多少钱|什么价|发布于|上市时间|发布会/i;
+  if (RESEARCH_INTENT_RE.test(trimmed)) return { type: 'complex', research: true };
+
+  // ④ 大模型判断：仅当它给出"干净的单标签"时才采信。
+  //    reasoning 模型输出 thinking 长文本（不含独立标签）→ 视为无效，落到 ⑤ 兜底，
+  //    绝不再把无效输出当成 simple（那会让需要检索的问题漏掉工具）。
   //    simple   → 直接作答（能答就直答，不调工具）
   //    complex  → 任务拆解（多步/文件/代码/分析，但无需实时外部资料）
-  //    research → 任务拆解 + 强制联网检索（需最新/外部真实资料，杜绝凭记忆编造）
+  //    research → 任务拆解 + 强制联网检索
   try {
     const messages = [
       {
         role: 'system',
         content:
-          'You are a router. Classify the user message into exactly ONE of three labels:\n' +
-          '- "simple": can be answered directly from general knowledge, is a greeting, opinion, or simple explanation. No tools needed.\n' +
-          '- "complex": requires multi-step work, file operations, code execution, searching, shell commands, or analysis, but does NOT require fetching live/external real-time data.\n' +
-          "- \"research\": requires live/external/real-time information (latest news, current scores, today's weather, recent events, specific up-to-date data) that must be retrieved with web_search rather than answered from memory.\n" +
-          'Respond with ONLY the single label word: simple, complex, or research.',
+          'Classify the user message into exactly ONE label. Reply with ONLY that one word, nothing else: simple, complex, research.\n' +
+          'simple = greeting / identity / opinion / general knowledge (no tools).\n' +
+          'complex = multi-step, code, files, analysis (no live data needed).\n' +
+          'research = needs live/external real-time data (news, scores, weather, prices, latest) via web_search.',
       },
       { role: 'user', content: trimmed },
     ];
     const result = await llm.chat(messages, { temperature: 0, maxTokens: 10 });
     const c = String(result || '').trim().toLowerCase();
-    if (c.includes('research')) return { type: 'complex', research: true };
-    if (c.includes('complex')) return { type: 'complex', research: false };
-    return { type: 'simple', research: false };
-  } catch {
-    // Fallback: if LLM call fails, default to complex (safe choice, but not forced research)
-    return { type: 'complex', research: false };
-  }
+    // 只接受以独立标签词开头/等于标签的干净输出；thinking 长文本一律不采信。
+    const m = c.match(/^\s*(research|complex|simple)\b/);
+    if (m) {
+      if (m[1] === 'research') return { type: 'complex', research: true };
+      if (m[1] === 'complex') return { type: 'complex', research: false };
+      return { type: 'simple', research: false };
+    }
+  } catch { /* 落到兜底 */ }
+
+  // ⑤ 兜底：complex（带工具规划环，但不强制 web_search）。
+  //    关键：绝不能默认 simple —— 否则 reasoning 模型的无效输出会让需要检索的问题漏掉工具。
+  return { type: 'complex', research: false };
 }
 
 // ============================================================
