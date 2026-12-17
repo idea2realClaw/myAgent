@@ -74,6 +74,53 @@ export class LLMAdapter {
     }
   }
 
+  // 带性能计量的流式输出：透传 stream() 的所有事件，并在结束时追加一个 perf 事件。
+  // prefill ≈ TTFT（发出请求到首 token 的耗时）；decode = 首 token 到末 token 的生成耗时。
+  // token 数用与 context-manager 一致的粗估（字符数 / 3.2），无需 provider 返回 usage。
+  async *streamWithMetrics(messages, options = {}) {
+    const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const t0 = now();
+    let firstAt = null;
+    let lastAt = null;
+    let outChars = 0;
+    let chunks = 0;
+    let inChars = 0;
+    if (Array.isArray(messages)) {
+      for (const m of messages) inChars += (m && typeof m.content === 'string') ? m.content.length : 0;
+    }
+    for await (const ev of this.stream(messages, options)) {
+      if (ev && ev.type === 'text' && ev.content) {
+        const ts = now();
+        if (firstAt === null) firstAt = ts;
+        lastAt = ts;
+        outChars += ev.content.length;
+        chunks += 1;
+      }
+      yield ev;
+    }
+    const tEnd = now();
+    const prefillMs = firstAt === null ? (tEnd - t0) : (firstAt - t0);
+    const decodeMs = (firstAt !== null && lastAt !== null) ? Math.max(0, lastAt - firstAt) : 0;
+    const inputTokens = Math.ceil(inChars / 3.2);
+    const outputTokens = Math.ceil(outChars / 3.2);
+    yield {
+      type: 'perf',
+      metrics: {
+        prefillMs: Math.round(prefillMs),
+        ttftMs: Math.round(prefillMs),
+        decodeMs: Math.round(decodeMs),
+        totalMs: Math.round(tEnd - t0),
+        inputTokens,
+        outputTokens,
+        prefillTokPerSec: prefillMs > 0 ? +(inputTokens / (prefillMs / 1000)).toFixed(1) : 0,
+        decodeTokPerSec: decodeMs > 0 ? +(outputTokens / (decodeMs / 1000)).toFixed(1) : 0,
+        chunks,
+        model: this.config.model || '',
+        provider: this.config.provider || '',
+      },
+    };
+  }
+
   // ── OpenAI-compatible (openai, openrouter) ─────────
 
   async _openaiChat(messages, options) {

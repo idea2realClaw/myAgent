@@ -2137,20 +2137,21 @@ async function runAgentLoop({ ws, session, llm, system, history, config, useTool
     return { content: text && text.trim() ? text : tr, buffered };
   };
 
-  // 3) 先按分类跑一趟；simple 路径先缓冲（不刷给前端）
-  const firstPass = await runPass(useTools, /* buffer */ !useTools);
+  // 3) 先按分类跑一趟。【流式改造】simple 路径也实时刷给前端（buffer=false），
+  //    ChatStream 在 token 到达时逐块渲染，而不是生成完再一次性回放。
+  const firstPass = await runPass(useTools, /* buffer */ false);
   if (firstPass.error) return { content: '' };
 
-  // 4) 兜底安全网：simple 路径下模型若退化成输出“未执行的工具调用”JSON，升级为 complex 重跑
+  // 4) 兜底安全网：simple 路径下模型若退化成输出“未执行的工具调用”JSON，升级为 complex 重跑。
+  //    由于输出已流式发出，重跑前先让前端清空已显示的气泡内容，避免残留垃圾。
   if (!useTools && looksLikeInvocation(firstPass.content)) {
+    broadcast(ws, { type: 'chat_reset' });
     broadcast(ws, { type: 'thinking', message: '🔧 检测到需要调用工具，切换为 agentic 模式重新执行...' });
     const secondPass = await runPass(true, /* buffer */ false);
     if (secondPass.error) return { content: '' };
     finalText = secondPass.content;
   } else {
     finalText = firstPass.content;
-    // 把缓冲的 simple 路径输出补发给前端
-    for (const f of firstPass.buffered) broadcast(ws, f);
   }
 
   // 5) 空响应兜底：模型在带工具场景下可能返回空响应（免费档限流 / 工具调用支持不稳定）。
@@ -2273,7 +2274,7 @@ async function planSelfCheck(llm, question, context) {
 }
 
 // ⑤ 汇总：基于真实结果写最终答案；仍未解决的列为「遗留问题」
-async function planSynthesize(llm, question, context, remaining, lastCmd) {
+function buildSynthesizeMessages(question, context, remaining, lastCmd) {
   const sys = [
     '你是总结助手。你的唯一任务是【直接回答用户的原始问题】，答案必须紧扣问题本身，不要跑题、不要只讲背景。',
     '你【必须以下方“已收集的检索资料”为事实依据】来组织答案：从其中标注为「web_search 等工具检索到的真实资料」的内容里，提取与问题直接相关的具体信息（数字、日期、名称、赛果、结论等）并据此作答。',
@@ -2288,10 +2289,35 @@ async function planSynthesize(llm, question, context, remaining, lastCmd) {
   if (remaining && remaining.length) {
     user += `\n\n经自检仍未解决的缺口：\n- ${remaining.join('\n- ')}`;
   }
-  // 最后执行的命令与结果：总结时强制核对成败
   const lastBlock = buildLastCommandBlock(lastCmd);
   if (lastBlock) user += lastBlock;
-  return await llm.chat([{ role: 'system', content: sys }, { role: 'user', content: user }], { temperature: 0.3 });
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+
+async function planSynthesize(llm, question, context, remaining, lastCmd) {
+  return await llm.chat(buildSynthesizeMessages(question, context, remaining, lastCmd), { temperature: 0.3 });
+}
+
+// 【流式汇总】逐 token 把汇总文本推到前端 chat_chunk，并广播 perf。
+// 返回 { text, perf }；text 为空时由调用方重试。
+async function planSynthesizeStream(llm, ws, question, context, remaining, lastCmd, signal) {
+  const messages = buildSynthesizeMessages(question, context, remaining, lastCmd);
+  const opts = { temperature: 0.3 };
+  if (signal) opts.signal = signal;
+  let text = '';
+  let perf = null;
+  for await (const ev of llm.streamWithMetrics(messages, opts)) {
+    if (ev.type === 'text') {
+      text += ev.content || '';
+      broadcast(ws, { type: 'chat_chunk', content: ev.content });
+    } else if (ev.type === 'perf') {
+      perf = ev.metrics;
+    }
+  }
+  // 仅在确有输出时才上报性能：空 completion（随后会重试）不应产生一条 0-token 的假性能记录，
+  // 否则前端徽章可能选中这条空记录。
+  if (perf && text.trim()) broadcast(ws, { type: 'perf', stage: '汇总', ...perf });
+  return { text, perf };
 }
 
 // 命令/代码执行类工具（输出长，且总结时必须核对成败）
@@ -2584,11 +2610,14 @@ async function runPlannedLoop({ ws, session, llm, system, history, config, resea
   let finalText = '';
   let synthError = null;
   try {
-    finalText = String(await planSynthesize(llm, question, context, remaining, session.lastCommandResults) || '').trim();
+    // 【流式汇总】逐 token 推到前端；仅在确有文本时才创建/写入气泡
+    const r1 = await planSynthesizeStream(llm, ws, question, context, remaining, session.lastCommandResults, session.llmAbort?.signal);
+    finalText = String(r1.text || '').trim();
     // 兜底：汇总偶尔返回空（模型空 completion / 截断），重试一次（缩短上下文避免超长）
     if (!finalText) {
       console.log('[PlannedLoop] 汇总首次返回空，重试一次');
-      finalText = String(await planSynthesize(llm, question, context.slice(-12000), remaining, session.lastCommandResults) || '').trim();
+      const r2 = await planSynthesizeStream(llm, ws, question, context.slice(-12000), remaining, session.lastCommandResults, session.llmAbort?.signal);
+      finalText = String(r2.text || '').trim();
     }
   } catch (e) { finalText = ''; synthError = e.message; }
   finalText = identity.filterOutput((finalText || '').trim());
@@ -2893,6 +2922,10 @@ function adaptKernelEventToWs(kev, { ws, executedTools }) {
     case 'tool_result':
       return { type: 'tool_result', success: kev.ok, output: kev.resultText, callId: kev.callId };
     case 'finished':
+      // 把本回合 LLM 的 prefill/decode 性能推给前端（由 done 收尾正文）
+      if (ws && kev.endPayload && kev.endPayload.perf) {
+        broadcast(ws, { type: 'perf', stage: kev.roundNo > 1 ? `第${kev.roundNo}轮` : '回答', ...kev.endPayload.perf });
+      }
       return null; // 由 done 收尾
     case 'max_rounds_reached':
       if (ws) broadcast(ws, { type: 'thinking', message: `⚠️ 达到最大回合(${kev.maxRounds})，停止以避免无限循环` });
@@ -3023,26 +3056,35 @@ function parseInvocation(text) {
 // 解析并合成 tool_call 帧，使内核真正执行该工具，而不是把 JSON 当成最终答案、工具静默不执行。
 function makeOpenRoundStream(llm, supportsTools, toolSchemas, signal) {
   return async function* (_roundNo, sendWire) {
-    let frames = [];
+    // 【流式改造】逐块实时 yield，不再先把所有帧攒到数组末尾再发。
+    // 这样前端 chat_chunk 会在 token 到达时立即渲染，ChatStream 呈真正流式。
     let textBuf = '';
     let sawToolCall = false;
+    let perf = null;
     const streamOpts = supportsTools ? { tools: toolSchemas, temperature: 0.7 } : { temperature: 0.7 };
     if (signal) streamOpts.signal = signal;
     try {
-      for await (const chunk of llm.stream(sendWire, streamOpts)) {
-        if (chunk.type === 'text') { textBuf += chunk.content || ''; frames.push({ type: 'chunk', text: chunk.content }); }
-        else if (chunk.type === 'tool_call') { sawToolCall = true; frames.push({ type: 'tool_call', id: chunk.id, name: chunk.name, arguments: chunk.arguments }); }
+      for await (const chunk of llm.streamWithMetrics(sendWire, streamOpts)) {
+        if (chunk.type === 'text') {
+          textBuf += chunk.content || '';
+          yield { type: 'chunk', text: chunk.content };
+        } else if (chunk.type === 'tool_call') {
+          sawToolCall = true;
+          yield { type: 'tool_call', id: chunk.id, name: chunk.name, arguments: chunk.arguments };
+        } else if (chunk.type === 'perf') {
+          perf = chunk.metrics;
+        }
       }
-      // 退化兜底：本应走工具却只吐了 JSON 文本
+      // 退化兜底：本应走工具却只吐了 JSON 文本。
+      // 注意：文本已流式发出；这里补发一个 tool_call，前端已有 chat_chunk 不受影响。
       if (!sawToolCall && looksLikeInvocation(textBuf)) {
         const inv = parseInvocation(textBuf);
-        if (inv) frames = [{ type: 'tool_call', id: `call_${_roundNo}_0`, name: inv.name, arguments: inv.args }];
+        if (inv) yield { type: 'tool_call', id: `call_${_roundNo}_0`, name: inv.name, arguments: inv.args };
       }
-      frames.push({ type: 'end', payload: {} });
+      yield { type: 'end', payload: { perf } };
     } catch (e) {
-      frames.push({ type: 'error', message: e.message });
+      yield { type: 'error', message: e.message };
     }
-    for (const f of frames) yield f;
   };
 }
 

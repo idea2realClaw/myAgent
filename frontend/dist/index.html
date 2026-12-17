@@ -702,6 +702,22 @@
     .status-bar.synthesizing { border-left-color: var(--yellow); }
     .status-bar.error { border-left-color: var(--red); color: var(--red); }
 
+    /* ── 生成性能徽章 (Prefill / Decode) ─────────────────── */
+    .perf-badge {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+      margin-top: 8px; padding: 6px 10px;
+      background: var(--bg3); border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 0.75rem; color: var(--text3); line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+    }
+    .perf-badge .perf-title {
+      color: var(--accent2); font-weight: 700; letter-spacing: .02em;
+    }
+    .perf-badge .perf-item { white-space: nowrap; }
+    .perf-badge .perf-item b { color: var(--text2); font-weight: 600; }
+    .perf-badge .perf-hi { color: var(--green); font-weight: 600; }
+
     /* ── Markdown rendering ──────────────────────────────── */
     .md-content { font-size: 0.875rem; line-height: 1.7; }
     .md-content h1, .md-content h2, .md-content h3 {
@@ -1995,6 +2011,8 @@ let subtaskCards = {};
 let subtaskStreams = {};
 let currentAssistantBubble = null;
 let isThinking = false;
+// 生成性能：一次回答可能有多个回合的 perf 事件，收集后在 done/finalize 时统一渲染徽章
+let pendingPerf = [];
 
 // ── Subtask Panel（子任务面板）─────────────────────────────
 let subtaskPanels = {};
@@ -2337,6 +2355,30 @@ function handleMessage(msg) {
     appendToAssistantBubble(msg.content);
   }
 
+  else if (type === 'chat_reset') {
+    // 后端 simple 路径退化重跑：清空当前已流式输出的垃圾内容
+    if (currentAssistantBubble) {
+      const c = currentAssistantBubble.querySelector('.md-content');
+      if (c) c.innerHTML = '';
+    }
+    streamBuffer = '';
+    streamEl = null;
+    pendingPerf = [];
+    appendLog('info', '🧹 已清空退化输出，重新执行');
+  }
+
+  else if (type === 'perf') {
+    // 生成性能：prefill(≈首token延迟) / decode(生成耗时) / tokens/s
+    pendingPerf.push(msg);
+    appendLog('info', `⚡ ${msg.stage || '生成'} 性能`, {
+      prefill: msg.prefillMs + 'ms', decode: msg.decodeMs + 'ms',
+      decodeTps: msg.decodeTokPerSec + ' tok/s',
+      tokens: msg.outputTokens, model: msg.model,
+    });
+    // 若气泡已存在，实时挂上/更新徽章
+    renderPerfBadge(currentAssistantBubble);
+  }
+
   else if (type === 'synthesizing') {
     showStatus('✨ Synthesizing results...', 'synthesizing');
     currentAssistantBubble = createAssistantBubble();
@@ -2364,10 +2406,12 @@ function handleMessage(msg) {
 
     // If no synthesis happened (single task), render now
     if (!currentAssistantBubble) {
-      renderAssistantMessage(msg.content);
+      const rendered = renderAssistantMessage(msg.content);
+      renderPerfBadge(rendered);
     } else {
       finalizeAssistantBubble();
     }
+    pendingPerf = [];
     currentAssistantBubble = null;
     currentPlanCard = null;
     subtaskCards = {};
@@ -2953,12 +2997,38 @@ function appendToAssistantBubble(chunk) {
   }
 }
 
+// 把收集到的 perf 事件渲染成性能徽章，挂到指定气泡（默认当前气泡）内。
+// 每次调用先移除旧徽章再重建，保证多回合时显示最后一次/汇总的性能。
+function renderPerfBadge(bubbleEl) {
+  if (!bubbleEl || !pendingPerf.length) return;
+  const wrap = bubbleEl.querySelector('.msg-content-wrap');
+  if (!wrap) return;
+  let badge = wrap.querySelector('.perf-badge');
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.className = 'perf-badge';
+    wrap.appendChild(badge);
+  }
+  // 多回合时优先展示汇总(stage='汇总')，取最后一条有效汇总（跳过 0 输出的空完成），否则最后一条
+  const synthPerfs = pendingPerf.filter(p => p.stage === '汇总' && (p.outputTokens || 0) > 0);
+  const m = synthPerfs[synthPerfs.length - 1] || pendingPerf[pendingPerf.length - 1];
+  const fmt = (n) => (n == null ? '-' : n);
+  badge.innerHTML =
+    `<span class="perf-title">⚡ 生成性能</span>` +
+    `<span class="perf-item">阶段 <b>${escapeHtml(String(m.stage || '生成'))}</b></span>` +
+    `<span class="perf-item">Prefill <b>${fmt(m.prefillMs)}ms</b> <span style="opacity:.7">(${fmt(m.prefillTokPerSec)} tok/s)</span></span>` +
+    `<span class="perf-item">Decode <b class="perf-hi">${fmt(m.decodeMs)}ms</b> <span style="opacity:.7">(${fmt(m.decodeTokPerSec)} tok/s)</span></span>` +
+    `<span class="perf-item">输出 <b>${fmt(m.outputTokens)}</b> tok</span>` +
+    `<span class="perf-item" style="opacity:.65">${escapeHtml(String(m.model || ''))}</span>`;
+}
+
 function finalizeAssistantBubble() {
   if (streamEl) {
     streamEl.innerHTML = marked.parse(streamBuffer);
     streamEl.id = '';
     streamEl = null;
   }
+  renderPerfBadge(currentAssistantBubble);
 
   // Save assistant message to conversation
   // Use _currentStreamConversationId to ensure message is saved to the correct conversation
@@ -3000,6 +3070,7 @@ function renderAssistantMessage(content) {
   `;
   container.appendChild(el);
   scrollToBottom();
+  return el;
 }
 
 function renderErrorMessage(msg) {
