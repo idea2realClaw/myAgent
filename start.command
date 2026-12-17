@@ -17,6 +17,38 @@ BACKEND_DIR="$SCRIPT_DIR/backend"
 SERVER_JS="$BACKEND_DIR/server.js"
 APP_PORT=3737
 
+# ── macOS Version Detection / MinVersion Selection ────────
+# 与 start.sh 保持一致：macOS 10.13 (High Sierra) 及以下自动切换到
+# 零依赖后端 server-min.cjs（同一 WebUI、同一端口、无需 npm install）
+__OS_TYPE="$(uname -s 2>/dev/null || echo 'Unknown')"
+__MACOS_VERSION=""
+if [ "$__OS_TYPE" = "Darwin" ]; then
+  __MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || true)"
+fi
+__MIN_VERSION=0
+if [ -n "$__MACOS_VERSION" ]; then
+  __MACOS_MAJOR="$(printf '%s' "$__MACOS_VERSION" | cut -d. -f1)"
+  __MACOS_MINOR="$(printf '%s' "$__MACOS_VERSION" | cut -d. -f2)"
+  if [ -z "$__MACOS_MINOR" ]; then __MACOS_MINOR=0; fi
+  if [ "$__MACOS_MAJOR" -lt 10 ] 2>/dev/null || \
+     { [ "$__MACOS_MAJOR" -eq 10 ] 2>/dev/null && [ "$__MACOS_MINOR" -le 13 ] 2>/dev/null; }; then
+    __MIN_VERSION=1
+  fi
+fi
+# MYAGENT_MODE=min|standard|auto 覆盖自动检测（方便测试）
+case "${MYAGENT_MODE:-auto}" in
+  min)                  __MIN_VERSION=1 ;;
+  full|standard|normal) __MIN_VERSION=0 ;;
+esac
+if [ "$__MIN_VERSION" -eq 1 ]; then
+  SERVER_JS="$BACKEND_DIR/server-min.cjs"
+  if [ ! -f "$SERVER_JS" ]; then
+    echo "❌ MinVersion backend not found: $SERVER_JS"
+    read -p "Press Enter to close this window..."
+    exit 1
+  fi
+fi
+
 # ── Node.js discovery (macOS / Linux common locations) ──
 for __node_dir in \
   "/usr/local/bin" \
@@ -90,7 +122,9 @@ start_server() {
   fi
   mkdir -p "$SCRIPT_DIR/logs" "$BACKEND_DIR/logs" "$SCRIPT_DIR/identity"
 
-  if [ ! -d "$BACKEND_DIR/node_modules" ]; then
+  if [ "$__MIN_VERSION" -eq 1 ]; then
+    echo "🧩 MinVersion: skipping npm install (zero npm dependencies)"
+  elif [ ! -d "$BACKEND_DIR/node_modules" ]; then
     echo "📦 Installing dependencies (first run may take a moment)..."
     (cd "$BACKEND_DIR" && npm install) || true
   fi
@@ -110,6 +144,11 @@ echo "            MyAgent Launcher"
 echo "=============================================="
 echo "Node.js : $(command -v node)"
 echo "Path    : $SCRIPT_DIR"
+if [ "$__MIN_VERSION" -eq 1 ]; then
+  echo "Mode    : MinVersion (macOS <=10.13, zero npm dependencies)"
+else
+  echo "Mode    : Standard"
+fi
 echo ""
 
 # ── Launch ──

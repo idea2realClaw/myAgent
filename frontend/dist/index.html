@@ -536,6 +536,23 @@
     .form-group select:focus, .form-group input:focus {
       outline: none; border-color: var(--accent);
     }
+    .apikey-row { display: flex; align-items: center; gap: 8px; }
+    .apikey-row #cfg-apikey { flex: 1; min-width: 0; }
+    .apikey-show {
+      display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+      font-size: 0.6875rem !important; text-transform: none !important;
+      letter-spacing: 0 !important; color: var(--text2) !important; cursor: pointer;
+    }
+    .apikey-show input { cursor: pointer; accent-color: var(--accent); width: auto !important; padding: 0 !important; }
+    .apikey-verify-result { font-size: 0.6875rem; min-height: 14px; word-break: break-word; line-height: 1.4; }
+    .apikey-verify-result.ok { color: #4caf50; }
+    .apikey-verify-result.bad { color: #f44336; }
+    .btn-verify-key {
+      align-self: flex-start; padding: 5px 10px; margin-top: 2px;
+      border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--bg3); color: var(--text2); font-size: 0.6875rem; cursor: pointer;
+    }
+    .btn-verify-key:hover { border-color: var(--accent); color: var(--text); }
     .btn-save {
       padding: 8px; border-radius: var(--radius-sm); border: none;
       background: var(--accent); color: #fff; font-size: 0.8125rem; font-weight: 600;
@@ -1621,7 +1638,12 @@
         </div>
         <div class="form-group">
           <label>API Key</label>
-          <input type="password" id="cfg-apikey" placeholder="sk-..." />
+          <div class="apikey-row">
+            <input type="password" id="cfg-apikey" placeholder="sk-..." />
+            <label class="apikey-show"><input type="checkbox" id="cfg-apikey-show" onchange="toggleApiKeyShow()" /> show</label>
+          </div>
+          <div id="apikey-verify-result" class="apikey-verify-result"></div>
+          <button type="button" class="btn-verify-key" onclick="verifyApiKey()">🔍 校验保存的 Key</button>
         </div>
         <div class="form-group" id="model-group">
           <label>Model <span style="color:var(--text3);font-size: 0.625rem;text-transform:none">(type or pick from list)</span></label>
@@ -2389,7 +2411,7 @@ function handleMessage(msg) {
       model,
       baseURL,
       temperature,
-      hasApiKey: !!(document.getElementById('cfg-apikey').value && document.getElementById('cfg-apikey').value !== '***'),
+      hasApiKey: !!(document.getElementById('cfg-apikey').value && !isApiKeyMask(document.getElementById('cfg-apikey').value)),
     };
     updateModelBadge(getModelAlias(model) || model);
     // Reload models to pick up newly added model
@@ -3371,6 +3393,55 @@ function onProviderChange(keepModel = false) {
   badge.textContent = names[p] || p;
 }
 
+// 判断字符串是否为纯星号掩码（*** / ******* 等）
+function isApiKeyMask(v) { return typeof v === 'string' && /^\*+$/.test(v.trim()); }
+
+// 切换 API Key 显示/隐藏：开启时从后端读取真实 key 显示，关闭时回到掩码
+function toggleApiKeyShow() {
+  const input = document.getElementById('cfg-apikey');
+  const show = document.getElementById('cfg-apikey-show').checked;
+  if (show) {
+    fetch('/api/config/reveal-key').then(r => r.json()).then(d => {
+      if (d.apiKey) {
+        input.type = 'text';
+        input.value = d.apiKey;
+      } else {
+        input.type = 'text';
+        input.value = '';
+        showToast('当前没有已保存的 Key', 'info');
+      }
+    }).catch(e => showToast('读取 Key 失败: ' + e.message, 'error'));
+  } else {
+    input.type = 'password';
+    input.value = window._hasApiKey ? '*******' : '';
+  }
+}
+
+// 校验保存的 Key：调用后端真实鉴权探测端点，把结果显示在输入框下方
+function verifyApiKey() {
+  const box = document.getElementById('apikey-verify-result');
+  box.className = 'apikey-verify-result';
+  box.textContent = '校验中…';
+  fetch('/api/config/verify-key', { method: 'POST' })
+    .then(r => r.json())
+    .then(d => {
+      if (d.ok) {
+        box.className = 'apikey-verify-result ok';
+        box.textContent = '✅ 有效 · ' + (d.masked || '') + ' (' + (d.length || 0) + ' 字符) · ' + (d.detail || '鉴权通过');
+      } else if (d.error && !d.status) {
+        box.className = 'apikey-verify-result bad';
+        box.textContent = '⚠️ ' + d.error + (d.hint ? ' · ' + d.hint : '');
+      } else {
+        box.className = 'apikey-verify-result bad';
+        box.textContent = '❌ 无效 · ' + (d.masked || '') + ' (' + (d.length || 0) + ' 字符) · HTTP ' + d.status + ' ' + (d.detail || '');
+      }
+    })
+    .catch(e => {
+      box.className = 'apikey-verify-result bad';
+      box.textContent = '校验请求失败: ' + e.message;
+    });
+}
+
 function saveSettings() {
   try {
     const provider = document.getElementById('cfg-provider').value;
@@ -3394,8 +3465,8 @@ function saveSettings() {
       if (_lastSavedConfig.model !== model) hasChanges = true;
       if (_lastSavedConfig.baseURL !== baseURL) hasChanges = true;
       if (_lastSavedConfig.temperature !== temperature) hasChanges = true;
-      // API key changed if field is not empty and not '***'
-      if (apiKey && apiKey !== '***') hasChanges = true;
+      // API key changed if field is not empty and not a mask (*** / *******)
+      if (apiKey && !isApiKeyMask(apiKey)) hasChanges = true;
     } else {
       hasChanges = true; // first save, always has changes
     }
@@ -3428,7 +3499,7 @@ function saveSettings() {
         .then(() => {
           showToast('Settings saved', 'success');
           // Update last saved config
-          _lastSavedConfig = { provider, model, baseURL, temperature, hasApiKey: !!(apiKey && apiKey !== '***') };
+          _lastSavedConfig = { provider, model, baseURL, temperature, hasApiKey: !!(apiKey && !isApiKeyMask(apiKey)) };
         })
         .catch(() => showToast('Save failed — is the server running?', 'error'));
     }
@@ -3550,7 +3621,13 @@ async function loadConfig() {
     document.getElementById('temp-val').textContent = cfg.temperature ?? 0.7;
     document.getElementById('provider-badge').textContent =
       (cfg.provider || 'openrouter').charAt(0).toUpperCase() + (cfg.provider || 'openrouter').slice(1);
-    document.getElementById('cfg-apikey').value = cfg.hasApiKey ? '***' : '';
+    // 密钥默认以掩码显示；show 开关关闭状态，避免加载后误显示真实 key
+    const apiInput = document.getElementById('cfg-apikey');
+    apiInput.type = 'password';
+    apiInput.value = cfg.hasApiKey ? '*******' : '';
+    const showToggle = document.getElementById('cfg-apikey-show');
+    if (showToggle) showToggle.checked = false;
+    // 不清空校验结果框：避免用户提前点「校验」时结果被本函数延迟完成后覆盖
     window._hasApiKey = Boolean(cfg.hasApiKey);
 
     // Store last saved config for change detection

@@ -138,6 +138,15 @@ console.error = (...args) => {
 // 解析最终使用的 API Key：优先级 环境变量/.env > config.json（占位符视为空）
 // 这样 config.json 里只放占位符（如 ${OPENROUTER_API_KEY}），真实密钥通过 .env 或环境变量注入，永不入库。
 const API_KEY_PLACEHOLDER_RE = /\$\{|\.\.\.|your_|replace_|placeholder|<<|>>/i;
+// 合法 API Key 必须是 ASCII、无空白（HTTP Authorization header 只接受 Latin-1；
+// 一旦粘进中文/空格/换行，底层 fetch 会抛 "character ... greater than 255"，
+// SDK 再包装成误导性的 "Connection error."）。拒绝这类垃圾输入，避免假 hasApiKey:true。
+const API_KEY_FORMAT_RE = /^[A-Za-z0-9._~+/=-]{8,500}$/;
+function isValidApiKeyFormat(value) {
+  return API_KEY_FORMAT_RE.test(String(value));
+}
+// API Key 掩码：前端用纯星号表示「保留原密钥 / 已保存」，1 个或多个 * 都算掩码
+const API_KEY_MASK_RE = /^\*+$/;
 // config.json 中原始的 apiKey 字符串（可能是占位符），用于 saveConfig 时避免把真实密钥回写文件
 let rawFileApiKey = '';
 
@@ -145,9 +154,10 @@ function resolveApiKey(cfg) {
   const provider = (cfg && cfg.provider) || 'openrouter';
   const envName = provider.toUpperCase().replace(/-/g, '_') + '_API_KEY';
   const fromEnv = process.env[envName] || process.env.MYAGENT_API_KEY;
-  if (fromEnv && fromEnv.trim()) return fromEnv.trim();
+  if (fromEnv && fromEnv.trim() && isValidApiKeyFormat(fromEnv.trim())) return fromEnv.trim();
   const fileKey = (cfg && cfg.apiKey) || '';
-  if (fileKey && !API_KEY_PLACEHOLDER_RE.test(fileKey)) return fileKey; // 兼容尚未迁移的老配置（config.json 直接写密钥）
+  // 兼容尚未迁移的老配置（config.json 直接写密钥）；同样过滤格式非法的垃圾值
+  if (fileKey && !API_KEY_PLACEHOLDER_RE.test(fileKey) && isValidApiKeyFormat(fileKey)) return fileKey;
   return '';
 }
 
@@ -973,17 +983,82 @@ app.get('/api/config', (req, res) => {
   });
 });
 
+// Reveal the currently saved API key (for the Settings "show" toggle).
+// Local-only WebUI, so returning the key to the local browser is acceptable.
+app.get('/api/config/reveal-key', (req, res) => {
+  const cfg = loadConfig();
+  const key = resolveApiKey(cfg) || '';
+  res.json({
+    apiKey: key,
+    masked: key ? key.slice(0, 8) + '*'.repeat(Math.max(0, Math.min(12, key.length - 12))) + key.slice(-4) : '',
+    length: key.length,
+    source: key ? (process.env.MYAGENT_API_KEY ? 'MYAGENT_API_KEY' : (process.env[(cfg.provider || 'openrouter').toUpperCase().replace(/-/g, '_') + '_API_KEY'] ? '.env' : 'config.json')) : 'none',
+  });
+});
+
+// Verify the currently saved API key by making a real auth probe to the provider.
+app.post('/api/config/verify-key', async (req, res) => {
+  const cfg = loadConfig();
+  const key = resolveApiKey(cfg) || '';
+  const provider = (cfg.provider || 'openrouter').toLowerCase();
+  const baseURL = (cfg.baseURL || (provider === 'openai' ? 'https://api.openai.com/v1' : provider === 'anthropic' ? 'https://api.anthropic.com/v1' : 'https://openrouter.ai/api/v1')).replace(/\/+$/, '');
+  if (!key) return res.json({ ok: false, error: '没有已保存的 API Key', hint: '请先在上方填入并保存密钥' });
+
+  let url, headers;
+  if (provider === 'anthropic') {
+    url = baseURL + '/models';
+    headers = { 'x-api-key': key, 'anthropic-version': '2023-06-01' };
+  } else if (provider === 'openrouter') {
+    // OpenRouter 专门的 key 信息端点：有效返回 200，无效返回 401 User not found.
+    url = baseURL + '/key';
+    headers = { 'Authorization': 'Bearer ' + key };
+  } else {
+    url = baseURL + '/models';
+    headers = { 'Authorization': 'Bearer ' + key };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const resp = await fetch(url, { headers, signal: controller.signal });
+    clearTimeout(timer);
+    let body = '';
+    try { body = await resp.text(); } catch { /* ignore */ }
+    let detail = '';
+    try {
+      const j = JSON.parse(body);
+      detail = j.error?.message || j.message || '';
+    } catch { detail = body.slice(0, 160); }
+    res.json({
+      ok: resp.ok,
+      status: resp.status,
+      provider,
+      endpoint: url,
+      detail: detail || (resp.ok ? '鉴权通过' : resp.statusText),
+      masked: key.slice(0, 8) + '*'.repeat(Math.max(0, Math.min(12, key.length - 12))) + key.slice(-4),
+      length: key.length,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    res.json({ ok: false, error: '请求失败: ' + err.message, provider, endpoint: url, masked: key.slice(0, 8) + '***' + key.slice(-4), length: key.length });
+  }
+});
+
 // Update config
 app.post('/api/config', (req, res) => {
   const existing = loadConfig();
   const updated = { ...existing, ...req.body };
-  if (req.body.apiKey === '***') {
-    // 前端只回传掩码：保留 config.json 原有占位符，绝不把环境变量里的真实密钥写回文件
+  if (typeof req.body.apiKey === 'string' && API_KEY_MASK_RE.test(req.body.apiKey.trim())) {
+    // 前端只回传掩码（*** / *******）：保留 config.json 原有占位符，绝不把环境变量里的真实密钥写回文件
     updated.apiKey = rawFileApiKey;
   } else if (req.body.apiKey && !API_KEY_PLACEHOLDER_RE.test(req.body.apiKey)) {
-    // 用户在 UI 填入真实密钥 → 落到 .env（gitignore），config.json 仅保留占位符
+    // 用户在 UI 填入真实密钥 → 先校验格式，合法才落到 .env（gitignore）
+    const cleanKey = String(req.body.apiKey).trim();
+    if (!isValidApiKeyFormat(cleanKey)) {
+      return res.status(400).json({ error: 'API Key 格式无效：只能包含英文字母、数字和 . _ ~ + / = -，且长度 8-500。请检查是否误粘贴了中文提示文字或空格。' });
+    }
     const provider = (updated.provider || 'openrouter').toUpperCase().replace(/-/g, '_');
-    upsertEnvKey(provider + '_API_KEY', String(req.body.apiKey).trim());
+    upsertEnvKey(provider + '_API_KEY', cleanKey);
     updated.apiKey = rawFileApiKey || '${' + provider + '_API_KEY}';
   } else {
     // 占位符或空字符串 → 原样保存（用户主动清空/保留占位符）
@@ -1308,7 +1383,24 @@ wss.on('connection', (ws) => {
       await handleChat(sessionId, session, { content: lastUserContent, conversationId: msg.conversationId });
       return;
     } else if (msg.type === 'config_update') {
-      session.config = { ...session.config, ...msg.config };
+      const patch = { ...(msg.config || {}) };
+      // 与 /api/config POST 保持一致的密钥处理：
+      //   '***'  → 前端掩码，保留现有 key（不覆盖成掩码本身）
+      //   真实 key → 落盘到 .env（config.json 只留占位符），并立即对本进程生效
+      if (typeof patch.apiKey === 'string' && API_KEY_MASK_RE.test(patch.apiKey.trim())) {
+        patch.apiKey = session.config.apiKey || rawFileApiKey || '';
+      } else if (patch.apiKey && !API_KEY_PLACEHOLDER_RE.test(patch.apiKey)) {
+        const cleanKey = String(patch.apiKey).trim();
+        if (!isValidApiKeyFormat(cleanKey)) {
+          broadcast(ws, { type: 'error', message: 'API Key 格式无效：只能包含英文字母、数字和 . _ ~ + / = -，长度 8-500；请检查是否误粘贴了中文提示文字。原有密钥已保留。' });
+          delete patch.apiKey; // 拒绝本次 key，保留现有
+        } else {
+          const provider = (patch.provider || session.config.provider || 'openrouter').toUpperCase().replace(/-/g, '_');
+          upsertEnvKey(provider + '_API_KEY', cleanKey);
+          patch.apiKey = rawFileApiKey || '${' + provider + '_API_KEY}';
+        }
+      }
+      session.config = { ...session.config, ...patch };
       saveConfig(session.config);
       broadcast(ws, { type: 'config_saved' });
       // 模型可能变更 → 重新广播上下文使用情况（新模型的窗口大小）
@@ -1707,10 +1799,16 @@ async function classifyQuestion(llm, userMessage) {
   // ① 含 URL → 必然需要联网/工具（web_fetch / web_search / shell），直接判 complex，跳过 LLM
   if (/https?:\/\//i.test(trimmed)) return { type: 'complex', research: false };
 
-  // ② 明显问候 → 直接作答，跳过 LLM（其余一律交给大模型判断，不再用关键词硬判）
-  const greetings = ['你好','您好','hi','hello','谢谢','thanks','再见','拜拜','好的','好','行','ok','OK'];
+  // ② 明显问候 / 身份介绍类 → 直接作答，跳过 LLM，也不进入带工具的规划环
+  //    （这类"简单问题"不需要、也不应该调用 web_search）
+  const greetings = ['你好','您好','hi','hello','hey','谢谢','thanks','再见','拜拜','好的','好','行','ok','OK'];
   for (const g of greetings) {
     if (trimmed === g || trimmed.startsWith(g)) return { type: 'simple', research: false };
+  }
+  // 自我身份/能力介绍类：who are you / what can you do / 你是谁 / 你能做什么 …
+  // 只匹配"整句就是问身份或能力"的短问句，避免误伤真正需要检索的问题。
+  if (/^(who|what) are (you|u)\b|^who r u\b|^(what can|what do) you do\b|^(你是谁|你叫什么|你叫什么名字|介绍一下你自己|介绍下你自己|自我介绍|你能做什么|你能干什么|你有什么功能|你都能做什么)[？?。!！~]*$/.test(trimmed)) {
+    return { type: 'simple', research: false };
   }
 
   // ③ 大模型判断：simple / complex / research 的唯一权威来源
@@ -1731,7 +1829,7 @@ async function classifyQuestion(llm, userMessage) {
       { role: 'user', content: trimmed },
     ];
     const result = await llm.chat(messages, { temperature: 0, maxTokens: 10 });
-    const c = result.trim().toLowerCase();
+    const c = String(result || '').trim().toLowerCase();
     if (c.includes('research')) return { type: 'complex', research: true };
     if (c.includes('complex')) return { type: 'complex', research: false };
     return { type: 'simple', research: false };
@@ -2473,11 +2571,11 @@ async function runPlannedLoop({ ws, session, llm, system, history, config, resea
   let finalText = '';
   let synthError = null;
   try {
-    finalText = (await planSynthesize(llm, question, context, remaining, session.lastCommandResults)).trim();
+    finalText = String(await planSynthesize(llm, question, context, remaining, session.lastCommandResults) || '').trim();
     // 兜底：汇总偶尔返回空（模型空 completion / 截断），重试一次（缩短上下文避免超长）
     if (!finalText) {
       console.log('[PlannedLoop] 汇总首次返回空，重试一次');
-      finalText = (await planSynthesize(llm, question, context.slice(-12000), remaining, session.lastCommandResults)).trim();
+      finalText = String(await planSynthesize(llm, question, context.slice(-12000), remaining, session.lastCommandResults) || '').trim();
     }
   } catch (e) { finalText = ''; synthError = e.message; }
   finalText = identity.filterOutput((finalText || '').trim());
@@ -2495,9 +2593,14 @@ async function runPlannedLoop({ ws, session, llm, system, history, config, resea
         const evidence = block.match(/【web_search 等工具检索到的真实资料】\n([\s\S]{0,800})/);
         return `- ${title}：${evidence ? evidence[1].replace(/\n/g, ' ').slice(0, 300) : '(未获得有效结果)'}`;
       });
-    finalText = '汇总阶段超时或失败，但我已完成了子任务检索。以下是已收集的关键资料摘要：\n\n' +
+    const reason = synthError
+      ? ((/401|403|unauthorized|invalid.{0,20}(key|token|credential)|user not found/i.test(synthError))
+          ? `鉴权失败（${synthError}）——请在 .env 或设置中填入有效的 API Key`
+          : `调用失败（${synthError}）`)
+      : '超时或模型返回空内容';
+    finalText = `汇总阶段失败：${reason}。已完成的子任务资料摘要：\n\n` +
       (snippets.length ? snippets.join('\n') : '(未获得有效子任务结果)') +
-      '\n\n如需完整答案，可重试或缩短问题范围。';
+      '\n\n如需完整答案，请先修复上述问题后重试。';
     if (remaining.length) finalText += `\n\n⚠️ 遗留问题：\n- ${remaining.join('\n- ')}`;
   }
 

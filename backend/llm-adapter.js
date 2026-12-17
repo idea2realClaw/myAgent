@@ -54,7 +54,11 @@ export class LLMAdapter {
       inner = this._openaiChat(messages, options);
     }
     // 统一超时熔断：即便 provider SDK 未正确处理底层超时，也保证 await 会返回/抛错。
-    return withTimeout(inner, ms, `llm.chat[${provider}]`);
+    const result = await withTimeout(inner, ms, `llm.chat[${provider}]`);
+    // 防御：部分 provider / 模型（尤其 reasoning 模型，或返回 tool_calls 时）
+    // 会把 message.content 置为 null/undefined。统一归一为字符串，
+    // 避免上层调用方直接 .trim() 时抛 "Cannot read properties of null"。
+    return typeof result === 'string' ? result : '';
   }
 
   async *stream(messages, options = {}) {
@@ -88,7 +92,14 @@ export class LLMAdapter {
       tools: options.tools || undefined,
       ...options.extra,
     });
-    return response.choices[0].message.content;
+    const content = response?.choices?.[0]?.message?.content;
+    // reasoning 模型可能把正文放进 reasoning/reasoning_content，content 为 null；
+    // 优先取正文，缺失时退回 reasoning 文本，再兜底为空串，绝不返回 null。
+    if (typeof content === 'string' && content) return content;
+    const msg = response?.choices?.[0]?.message || {};
+    const reasoning = msg.reasoning_content || msg.reasoning;
+    if (typeof reasoning === 'string' && reasoning) return reasoning;
+    return '';
   }
 
   async *_openaiStream(messages, options = {}) {
